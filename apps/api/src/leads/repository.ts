@@ -13,6 +13,7 @@ export type LeadSummary = {
   source: string;
   score: number;
   status: LeadStatus;
+  assignedTo: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -22,6 +23,7 @@ export type ListLeadsFilters = {
   status?: string;
   minScore?: string;
   maxScore?: string;
+  assignedTo?: string;
 };
 
 function toLeadSummary(row: typeof leadsTable.$inferSelect): LeadSummary {
@@ -32,6 +34,7 @@ function toLeadSummary(row: typeof leadsTable.$inferSelect): LeadSummary {
     source: row.source,
     score: row.score,
     status: row.status,
+    assignedTo: row.assignedTo,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -73,6 +76,10 @@ export async function listLeads(filters: ListLeadsFilters = {}): Promise<LeadSum
 
   if (normalizedMaxScore !== undefined) {
     conditions.push(lte(leadsTable.score, normalizedMaxScore));
+  }
+
+  if (filters.assignedTo) {
+    conditions.push(eq(leadsTable.assignedTo, filters.assignedTo));
   }
 
   const rows = await db
@@ -128,6 +135,21 @@ export async function updateLeadStatus(id: string, nextStatus: LeadStatus): Prom
     .returning();
 
   return toLeadSummary(updatedRows[0]);
+}
+
+export async function assignLeadToUser(id: string, assignedTo: string | null): Promise<LeadSummary> {
+  const rows = await db
+    .update(leadsTable)
+    .set({
+      assignedTo,
+      updatedAt: new Date(),
+    })
+    .where(eq(leadsTable.id, id))
+    .returning();
+
+  if (!rows[0]) throw new ValidationError('Lead not found');
+
+  return toLeadSummary(rows[0]);
 }
 
 export async function getLeadById(id: string): Promise<LeadSummary | null> {

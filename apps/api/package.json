@@ -16,9 +16,12 @@
   "dependencies": {
     "@scraperlead/types": "workspace:*",
     "drizzle-orm": "^0.44.6",
+    "jsonwebtoken": "^9.0.3",
+    "openai": "^6.39.0",
     "postgres": "^3.4.7"
   },
   "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.13.1",
     "drizzle-kit": "^0.31.4",
     "tsx": "^4.19.2"

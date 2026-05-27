@@ -20,6 +20,19 @@ export const emailDirectionEnum = pgEnum('email_direction', [
   'outbound',
 ]);
 
+export const userRoleEnum = pgEnum('user_role', ['admin', 'sales', 'ops', 'ia_qa']);
+
+export const usersTable = pgTable('users', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  email: text('email').notNull().unique(),
+  name: text('name').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  role: userRoleEnum('role').default('sales').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const queriesTable = pgTable('queries', {
   id: uuid('id').defaultRandom().primaryKey(),
   niche: text('niche').notNull(),
@@ -37,6 +50,8 @@ export const leadsTable = pgTable('leads', {
   domain: text('domain').notNull(),
   mainUrl: text('main_url').notNull(),
   source: text('source').notNull(),
+
+  assignedTo: uuid('assigned_to').references(() => usersTable.id, { onDelete: 'set null' }), // P2-11 Asignación de rol/owner
 
   score: integer('score').notNull(),
   status: leadStatusEnum('status').notNull(),
@@ -179,4 +194,84 @@ export const smtpConfigTable = pgTable('smtp_config', {
 
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const blockedDomainsTable = pgTable('blocked_domains', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  domain: text('domain').notNull(),
+  reason: text('reason'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  domainUniqueIdx: uniqueIndex('blocked_domains_unique_idx').on(table.domain),
+}));
+
+export const sequencesTable = pgTable('sequences', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const sequenceStepsTable = pgTable('sequence_steps', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  
+  sequenceId: uuid('sequence_id')
+    .notNull()
+    .references(() => sequencesTable.id, { onDelete: 'cascade' }),
+    
+  stepNumber: integer('step_number').notNull(),
+  delayHours: integer('delay_hours').notNull(),
+  
+  subject: text('subject').notNull(),
+  body: text('body').notNull(),
+  
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const leadSequenceStateTable = pgTable('lead_sequence_state', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  
+  leadId: uuid('lead_id')
+    .notNull()
+    .references(() => leadsTable.id, { onDelete: 'cascade' }),
+    
+  sequenceId: uuid('sequence_id')
+    .notNull()
+    .references(() => sequencesTable.id, { onDelete: 'cascade' }),
+    
+  currentStepId: uuid('current_step_id')
+    .references(() => sequenceStepsTable.id), // nullable para indicar completado si el step = null, o se usa status
+    
+  nextRunAt: timestamp('next_run_at', { withTimezone: true }),
+  status: text('status').default('active').notNull(), // e.g., 'active', 'paused', 'finished'
+  
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  leadUniqueSequenceIdx: uniqueIndex('lead_sequence_unique').on(table.leadId),
+}));
+
+export const imapConfigTable = pgTable('imap_config', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  host: text('host').notNull(),
+  port: integer('port').notNull(),
+  username: text('username').notNull(),
+  password: text('password').notNull(),
+  secure: boolean('secure').default(true).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const unidentifiedEmailsTable = pgTable('unidentified_emails', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  messageId: text('message_id').notNull(),
+  subject: text('subject').notNull(),
+  bodyText: text('body_text').notNull(),
+  bodyHtml: text('body_html'),
+  fromEmail: text('from_email').notNull(),
+  toEmail: text('to_email').notNull(),
+  receivedAt: timestamp('received_at').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

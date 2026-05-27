@@ -8,6 +8,7 @@ import {
   importLead,
   listLeads,
   updateLeadStatus,
+  assignLeadToUser,
   type ImportLeadPayload,
   ValidationError,
 } from './leads/repository.js';
@@ -25,6 +26,42 @@ import {
   testSmtpConnection,
   type SmtpConfigInput,
 } from './smtp/repository.js';
+import {
+  getImapConfig,
+  saveImapConfig,
+  testImapConnection,
+  type ImapConfigInput,
+} from './imap/repository.js';
+import {
+  listUnidentifiedEmails,
+  assignEmailToLead,
+} from './unidentified-emails/repository.js';
+import {
+  listLeadEmails,
+  RateLimitError,
+  sendEmailToLead,
+  type SendEmailInput,
+} from './email/repository.js';
+import {
+  listInboxThreads,
+  getInboxThread,
+} from './email/inbox-repository.js';
+import {
+  getBlockedDomains,
+  addBlockedDomain,
+} from './domain-blocks/repository.js';
+import { generateSuggestedReply } from './ai/repository.js';
+import {
+  listSequences,
+  getSequence,
+  createSequence,
+  updateSequence,
+  deleteSequence,
+  assignLeadToSequence,
+  unassignLeadFromSequence,
+  type SequenceInput,
+} from './sequences/repository.js';
+import { authenticate, generateToken, AuthError } from './auth/middleware.js';
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
 
@@ -41,7 +78,7 @@ function logError(context: string, error: unknown) {
 
 function applyCorsHeaders(response: ServerResponse) {
   response.setHeader('access-control-allow-origin', process.env.CORS_ALLOW_ORIGIN ?? '*');
-  response.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
+  response.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   response.setHeader('access-control-allow-headers', 'content-type,accept');
 }
 
@@ -76,6 +113,7 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
   const url = new URL(request.url ?? '/', 'http://localhost');
   const pathname = url.pathname;
   const pathParts = pathname.split('/').filter(Boolean);
+  console.log(`[API_DEBUG] Incoming: ${method} ${pathname}`);
 
   if (method === 'OPTIONS') {
     applyCorsHeaders(response);
@@ -92,6 +130,21 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
     });
   }
 
+  // ─── AUTH (TX-03) ───
+  if (method === 'POST' && pathname === '/auth/login') {
+    try {
+      const payload = await readJsonBody<{ userId: string; email: string; role: string }>(request);
+      if (!payload.userId || !payload.email || !payload.role) {
+        throw new ValidationError('Faltan datos para el login (userId, email, role)');
+      }
+      const token = generateToken(payload.userId, payload.email, payload.role);
+      return sendJson(response, 200, { token });
+    } catch (error) {
+      logError('Login error', error);
+      return sendJson(response, 400, { error: 'Invalid login payload' });
+    }
+  }
+
   if (method === 'GET' && pathname === '/') {
     return sendJson(response, 200, {
       service: 'api',
@@ -106,6 +159,7 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
         status: url.searchParams.get('status') ?? undefined,
         minScore: url.searchParams.get('minScore') ?? undefined,
         maxScore: url.searchParams.get('maxScore') ?? undefined,
+        assignedTo: url.searchParams.get('assignedTo') ?? undefined,
       });
       return sendJson(response, 200, {
         items,
@@ -161,6 +215,44 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
   if (method === 'GET' && pathname === '/inbox/threads') {
     const items = await listEmailThreads();
     return sendJson(response, 200, { items, total: items.length, mode: 'bootstrap' });
+  }
+
+  // GET /inbox — Lista de hilos de email (Inbox real)
+  if (method === 'GET' && pathname === '/inbox') {
+    try {
+      const q = url.searchParams.get('q') ?? undefined;
+      const limit = Number(url.searchParams.get('limit') ?? '50');
+      const offset = Number(url.searchParams.get('offset') ?? '0');
+      const result = await listInboxThreads({ q, limit, offset });
+      return sendJson(response, 200, result);
+    } catch (error) {
+      logError('Could not list inbox threads', error);
+      return sendJson(response, 500, { error: 'Could not list inbox threads' });
+    }
+  }
+
+  // GET /inbox/:id — Detalle de hilo con mensajes
+  if (method === 'GET' && pathParts.length === 2 && pathParts[0] === 'inbox') {
+    try {
+      const result = await getInboxThread(pathParts[1]);
+      if (!result) return sendJson(response, 404, { error: 'Thread not found' });
+      return sendJson(response, 200, result);
+    } catch (error) {
+      logError('Could not get inbox thread', error);
+      return sendJson(response, 500, { error: 'Could not get inbox thread' });
+    }
+  }
+
+  // POST /inbox/:id/generate-reply — Borrador IA
+  if (method === 'POST' && pathParts.length === 3 && pathParts[0] === 'inbox' && pathParts[2] === 'generate-reply') {
+    try {
+      const item = await generateSuggestedReply(pathParts[1]);
+      return sendJson(response, 200, { item });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not generate AI reply', error);
+      return sendJson(response, 500, { error: 'Could not generate AI reply' });
+    }
   }
 
   if (method === 'GET' && pathname === '/queries') {
@@ -231,10 +323,12 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
 
   if (method === 'GET' && pathname === '/smtp/config') {
     try {
+      authenticate(request, ['admin', 'ops']);
       const item = await getSmtpConfig();
       if (!item) return sendJson(response, 404, { error: 'No SMTP configuration found' });
       return sendJson(response, 200, { item });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof AuthError) return sendJson(response, error.status, { error: error.message });
       logError('Could not read SMTP config', error);
       return sendJson(response, 500, { error: 'Could not read SMTP config' });
     }
@@ -265,19 +359,95 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
     }
   }
 
+  // ─── IMAP Config ───
+  if (method === 'GET' && pathname === '/imap/config') {
+    try {
+      const item = await getImapConfig();
+      if (!item) return sendJson(response, 404, { error: 'No IMAP configuration found' });
+      return sendJson(response, 200, { item });
+    } catch (error) {
+      logError('Could not read IMAP config', error);
+      return sendJson(response, 500, { error: 'Could not read IMAP config' });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/imap/config') {
+    try {
+      const payload = await readJsonBody<ImapConfigInput>(request);
+      const item = await saveImapConfig(payload);
+      return sendJson(response, 201, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) return sendJson(response, 422, { error: error.message });
+      logError('Could not save IMAP config', error);
+      return sendJson(response, 500, { error: 'Could not save IMAP config' });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/imap/test') {
+    try {
+      const result = await testImapConnection();
+      return sendJson(response, 200, result);
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not test IMAP connection', error);
+      return sendJson(response, 500, { error: 'Could not test IMAP connection' });
+    }
+  }
+
+  // ─── Unidentified Emails ───
+  if (method === 'GET' && pathname === '/unidentified-emails') {
+    try {
+      const items = await listUnidentifiedEmails();
+      return sendJson(response, 200, { items, total: items.length });
+    } catch (error) {
+      logError('Could not list unidentified emails', error);
+      return sendJson(response, 500, { error: 'Could not list unidentified emails' });
+    }
+  }
+
+  if (method === 'POST' && pathParts.length === 3 && pathParts[0] === 'unidentified-emails' && pathParts[2] === 'assign') {
+    try {
+      const payload = await readJsonBody<{ leadId: string }>(request);
+      if (!payload.leadId) throw new ValidationError('leadId is required');
+      const item = await assignEmailToLead(pathParts[1], payload.leadId);
+      return sendJson(response, 201, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) {
+        const statusCode = error.message === 'Lead not found' || error.message === 'Unidentified email not found' ? 404 : 422;
+        return sendJson(response, statusCode, { error: error.message });
+      }
+      logError('Could not assign email', error);
+      return sendJson(response, 500, { error: 'Could not assign email' });
+    }
+  }
+
   if (method === 'GET' && pathname === '/automations') {
     const items = await listAutomationRules();
     return sendJson(response, 200, { items, total: items.length, mode: 'bootstrap' });
   }
 
   if (method === 'GET' && pathname === '/admin/overview') {
-    const item = await getOpsDashboardSummary();
-    return sendJson(response, 200, { item, mode: 'bootstrap' });
+    try {
+      authenticate(request, ['admin', 'ops']);
+      const item = await getOpsDashboardSummary();
+      return sendJson(response, 200, { item, mode: 'bootstrap' });
+    } catch (error: any) {
+      if (error instanceof AuthError) return sendJson(response, error.status, { error: error.message });
+    }
   }
 
   if (method === 'GET' && pathname === '/admin/jobs') {
-    const items = await listWorkerJobs();
-    return sendJson(response, 200, { items, total: items.length, mode: 'bootstrap' });
+    try {
+      authenticate(request, ['admin', 'ops']);
+      const items = await listWorkerJobs();
+      return sendJson(response, 200, { items, total: items.length, mode: 'bootstrap' });
+    } catch (error: any) {
+      if (error instanceof AuthError) return sendJson(response, error.status, { error: error.message });
+    }
   }
 
   if (method === 'PATCH' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'status') {
@@ -313,6 +483,27 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
       return sendJson(response, 500, {
         error: 'Could not update lead status',
       });
+    }
+  }
+
+  if (method === 'PATCH' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'assign') {
+    try {
+      const payload = await readJsonBody<{ assignedTo: string | null }>(request);
+      if (payload.assignedTo !== null && typeof payload.assignedTo !== 'string') {
+        throw new ValidationError('assignedTo must be a string or null');
+      }
+
+      const lead = await assignLeadToUser(pathParts[1], payload.assignedTo);
+      return sendJson(response, 200, { item: lead });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) {
+        const statusCode = error.message === 'Lead not found' ? 404 : 422;
+        return sendJson(response, statusCode, { error: error.message });
+      }
+      logError('Could not assign lead', error);
+      return sendJson(response, 500, { error: 'Could not assign lead' });
     }
   }
 
@@ -452,6 +643,191 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse) 
 
       logError('Could not enrich lead', error);
       return sendJson(response, 500, { error: 'Could not enrich lead' });
+    }
+  }
+
+  // POST /leads/:id/email — Enviar email a un lead (P2-05)
+  if (method === 'POST' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'email') {
+    try {
+      const payload = await readJsonBody<SendEmailInput>(request);
+      const result = await sendEmailToLead({ ...payload, leadId: pathParts[1] });
+      return sendJson(response, 201, { item: result });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof RateLimitError) return sendJson(response, 429, { error: error.message });
+      if (error instanceof ValidationError) {
+        const statusCode = error.message === 'Lead not found' ? 404 : 422;
+        return sendJson(response, statusCode, { error: error.message });
+      }
+      logError('Could not send email to lead', error);
+      return sendJson(response, 500, { error: 'Could not send email to lead' });
+    }
+  }
+
+  // POST /leads/:id/sequence — Enrollar lead a secuencia (ST-602)
+  if (method === 'POST' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'sequence') {
+    try {
+      const payload = await readJsonBody<{ sequenceId: string }>(request);
+      if (!payload.sequenceId) throw new ValidationError('sequenceId is required');
+      const item = await assignLeadToSequence(pathParts[1], payload.sequenceId);
+      return sendJson(response, 201, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) return sendJson(response, 422, { error: error.message });
+      logError('Could not assign sequence', error);
+      return sendJson(response, 500, { error: 'Could not assign sequence' });
+    }
+  }
+
+  // DELETE /leads/:id/sequence — Desuscribir lead de secuencia (ST-602)
+  if (method === 'DELETE' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'sequence') {
+    try {
+      const item = await unassignLeadFromSequence(pathParts[1]);
+      return sendJson(response, 200, { message: 'Lead unassigned from sequence', item });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not unassign sequence', error);
+      return sendJson(response, 500, { error: 'Could not unassign sequence' });
+    }
+  }
+
+  // GET /leads/:id/emails — Historial de emails de un lead (P2-07 ext)
+  if (method === 'GET' && pathParts.length === 3 && pathParts[0] === 'leads' && pathParts[2] === 'emails') {
+    try {
+      const items = await listLeadEmails(pathParts[1]);
+      return sendJson(response, 200, { items, total: items.length });
+    } catch (error) {
+      logError('Could not list lead emails', error);
+      return sendJson(response, 500, { error: 'Could not list lead emails' });
+    }
+  }
+
+  // GET /inbox — Lista de hilos de email (Inbox)
+  if (method === 'GET' && pathname === '/inbox') {
+    try {
+      const q = url.searchParams.get('q') ?? undefined;
+      const limit = Number(url.searchParams.get('limit') ?? '50');
+      const offset = Number(url.searchParams.get('offset') ?? '0');
+      const result = await listInboxThreads({ q, limit, offset });
+      return sendJson(response, 200, result);
+    } catch (error) {
+      logError('Could not list inbox threads', error);
+      return sendJson(response, 500, { error: 'Could not list inbox threads' });
+    }
+  }
+
+  // GET /inbox/:id — Detalle de hilo con mensajes
+  if (method === 'GET' && pathParts.length === 2 && pathParts[0] === 'inbox') {
+    try {
+      const result = await getInboxThread(pathParts[1]);
+      if (!result) return sendJson(response, 404, { error: 'Thread not found' });
+      return sendJson(response, 200, result);
+    } catch (error) {
+      logError('Could not get inbox thread', error);
+      return sendJson(response, 500, { error: 'Could not get inbox thread' });
+    }
+  }
+
+  // POST /inbox/:id/generate-reply — Borrador IA
+  if (method === 'POST' && pathParts.length === 3 && pathParts[0] === 'inbox' && pathParts[2] === 'generate-reply') {
+    try {
+      const item = await generateSuggestedReply(pathParts[1]);
+      return sendJson(response, 200, { item });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not generate AI reply', error);
+      return sendJson(response, 500, { error: 'Could not generate AI reply' });
+    }
+  }
+
+  // GET /domain-blocks
+  if (method === 'GET' && pathname === '/domain-blocks') {
+    try {
+      const items = await getBlockedDomains();
+      return sendJson(response, 200, { items, total: items.length });
+    } catch (error) {
+      logError('Could not get blocked domains', error);
+      return sendJson(response, 500, { error: 'Could not list blocked domains' });
+    }
+  }
+
+  // POST /domain-blocks
+  if (method === 'POST' && pathname === '/domain-blocks') {
+    try {
+      const payload = await readJsonBody<{ domain: string; reason?: string }>(request);
+      if (!payload.domain) throw new ValidationError('Domain is required');
+      const item = await addBlockedDomain(payload.domain, payload.reason);
+      return sendJson(response, 201, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) return sendJson(response, 422, { error: error.message });
+      logError('Could not block domain', error);
+      return sendJson(response, 500, { error: 'Could not block domain' });
+    }
+  }
+
+  // ─── Sequences CRUD ───
+  if (method === 'GET' && pathname === '/sequences') {
+    try {
+      const items = await listSequences();
+      return sendJson(response, 200, { items, total: items.length });
+    } catch (error) {
+      logError('Could not get sequences', error);
+      return sendJson(response, 500, { error: 'Could not list sequences' });
+    }
+  }
+
+  if (method === 'GET' && pathParts.length === 2 && pathParts[0] === 'sequences') {
+    try {
+      const item = await getSequence(pathParts[1]);
+      return sendJson(response, 200, { item });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not get sequence', error);
+      return sendJson(response, 500, { error: 'Could not get sequence' });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/sequences') {
+    try {
+      const payload = await readJsonBody<SequenceInput>(request);
+      if (!payload.name) throw new ValidationError('Sequence name is required');
+      const item = await createSequence(payload);
+      return sendJson(response, 201, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) return sendJson(response, 422, { error: error.message });
+      logError('Could not create sequence', error);
+      return sendJson(response, 500, { error: 'Could not create sequence' });
+    }
+  }
+
+  if (method === 'PUT' && pathParts.length === 2 && pathParts[0] === 'sequences') {
+    try {
+      const payload = await readJsonBody<Partial<SequenceInput>>(request);
+      const item = await updateSequence(pathParts[1], payload);
+      return sendJson(response, 200, { item });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(response, 400, { error: 'Invalid JSON payload' });
+      if (error instanceof RequestTooLargeError) return sendJson(response, 413, { error: error.message });
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not update sequence', error);
+      return sendJson(response, 500, { error: 'Could not update sequence' });
+    }
+  }
+
+  if (method === 'DELETE' && pathParts.length === 2 && pathParts[0] === 'sequences') {
+    try {
+      const item = await deleteSequence(pathParts[1]);
+      return sendJson(response, 200, { message: 'Sequence deleted', item });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendJson(response, 404, { error: error.message });
+      logError('Could not delete sequence', error);
+      return sendJson(response, 500, { error: 'Could not delete sequence' });
     }
   }
 
